@@ -28,7 +28,10 @@ DESKTOP_KEYCHAIN_SERVICE = "Claude Safe Storage"
 DESKTOP_CONFIG = os.path.expanduser(
     "~/Library/Application Support/Claude/config.json"
 )
-SOURCE_LABELS = {"desktop": "Claude Desktop", "code": "Claude Code"}
+SOURCE_LABELS = {"code": "Claude Code", "desktop": "Claude Desktop"}
+# 顯示順序，也決定誰是主要來源：選單列的數字取第一個查得到的來源，
+# 其餘只列在下拉選單裡。
+SOURCE_ORDER = ("code", "desktop")
 CACHE = os.path.expanduser("~/Library/Caches/claude-usage-bar/usage.json")
 # 快取超過 6 小時就視為過期，數字後面標問號
 STALE_AFTER = datetime.timedelta(hours=6)
@@ -237,7 +240,9 @@ def collect():
     now = datetime.datetime.now()
     results = []
 
-    for source, token_of in (("desktop", desktop_token), ("code", code_token)):
+    token_getters = {"code": code_token, "desktop": desktop_token}
+    for source in SOURCE_ORDER:
+        token_of = token_getters[source]
         error = None
         try:
             payload = fetch(token_of())
@@ -304,12 +309,12 @@ def main():
         return
 
     now = datetime.datetime.now()
-    # 選單列取所有帳號中最吃緊的那個，避免其中一邊快爆了卻看不出來
-    strictest_used = max(limit["percent"] for _, rows, _, _ in usable for limit in rows)
+    # 選單列只反映主要來源（SOURCE_ORDER 裡第一個查得到的），
+    # 其他帳號的數字仍然列在下拉選單裡。
+    _, primary_rows, primary_at, primary_error = usable[0]
+    strictest_used = max(limit["percent"] for limit in primary_rows)
     remaining = max(0, min(100, round(100 - strictest_used)))
-    stale = any(
-        error or now - fetched_at > STALE_AFTER for _, _, fetched_at, error in usable
-    )
+    stale = bool(primary_error) or now - primary_at > STALE_AFTER
 
     # 過期時選單列標記問號，避免把舊數字當成現況
     print(menu_bar_line(f"{remaining}%{'?' if stale else ''}", color_for(remaining)))
