@@ -4,7 +4,6 @@ set -euo pipefail
 
 repo="${0:A:h}"
 plugin_dir="$HOME/SwiftBarPlugins"
-snapshot="$HOME/Library/Application Support/Claude/plan-usage-history.json"
 
 echo "==> 檢查 Homebrew"
 if ! command -v brew >/dev/null 2>&1; then
@@ -29,17 +28,18 @@ cp "$repo/claude.5m.py" "$plugin_dir/claude.5m.py"
 chmod +x "$plugin_dir/claude.5m.py"
 
 echo "==> 啟動 SwiftBar"
-open -a SwiftBar
+# 用完整路徑：剛用 brew 裝完時 LaunchServices 還沒登錄，open -a SwiftBar 會失敗
+open /Applications/SwiftBar.app
 sleep 2
 open "swiftbar://refreshallplugins" || true
 
 echo "==> 檢查資料來源"
-if [[ -f "$snapshot" ]]; then
-  echo "找到 Claude Desktop 快照，選單列應該已經顯示用量。"
-  "$plugin_dir/claude.5m.py" | sed -n '3,4p'
+if security find-generic-password -s "Claude Code-credentials" -w >/dev/null 2>&1; then
+  echo "找到 Claude 憑證，選單列應該已經顯示用量。"
+  "$plugin_dir/claude.5m.py" | sed -n '3,$p' | grep -Ev '^(---|重新整理)'
 else
-  echo "尚未找到快照檔：$snapshot"
-  echo "請先安裝並登入 Claude Desktop，用一次之後數字才會出現。"
+  echo "Keychain 裡找不到 Claude 憑證。"
+  echo "請先在終端機執行 claude 並登入 Claude 訂閱帳號，數字才會出現。"
 fi
 
 echo

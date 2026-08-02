@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
 
 # <xbar.title>Claude Usage</xbar.title>
-# <xbar.version>v1.3</xbar.version>
-# <xbar.desc>顯示 Claude 訂閱方案的剩餘用量（讀取 Claude Desktop 的本機快照）</xbar.desc>
+# <xbar.version>v2.0</xbar.version>
+# <xbar.desc>顯示 Claude 訂閱方案的剩餘用量（查詢 Anthropic 官方用量 API）</xbar.desc>
 # <xbar.dependencies>python3</xbar.dependencies>
 
 """SwiftBar / xbar 插件：顯示 Claude 剩餘用量。
 
 檔名中的 5m 代表每 5 分鐘刷新一次。
-資料來源是 Claude Desktop 自己寫在本機的快照檔，本插件只做唯讀。
+資料來源是 Anthropic 的 OAuth 用量端點，認證用的 token 取自 Keychain 裡
+Claude Code 存的那份憑證。取回的結果會快取在本機，連線失敗時沿用舊值並標記過期。
 """
 
 import datetime
 import json
 import os
+import subprocess
 
-SNAPSHOT = os.path.expanduser(
-    "~/Library/Application Support/Claude/plan-usage-history.json"
-)
-# 快照超過 6 小時就視為過期（與 GlassQuota 的判定一致）
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+# Claude Code 登入後把 OAuth 憑證存在這個 Keychain 項目裡
+KEYCHAIN_SERVICE = "Claude Code-credentials"
+CACHE = os.path.expanduser("~/Library/Caches/claude-usage-bar/usage.json")
+# 快取超過 6 小時就視為過期，數字後面標問號
 STALE_AFTER = datetime.timedelta(hours=6)
-# 5 小時視窗在快照裡的 key，其餘 key 一律當成週限額
-SESSION_KEY = "fh"
+TIMEOUT = 10
 # 剩餘百分比低於這些門檻時，選單列數字改色。
 # 用黃色而非橘色，避免和標誌本身的橘撞在一起。
 WARN_BELOW = 40
@@ -55,59 +57,169 @@ def unavailable(reason):
     print("重新整理 | refresh=true")
 
 
-def load_latest():
-    with open(SNAPSHOT, encoding="utf-8") as f:
-        samples = json.load(f)["samples"]
+class UsageError(Exception):
+    """訊息直接顯示給使用者看，所以要寫成人話。"""
 
-    usable = [s for s in samples if isinstance(s.get("u"), dict) and s["u"]]
-    if not usable:
+
+def access_token():
+    """從 Keychain 取出 Claude Code 的 OAuth access token。"""
+    raw = subprocess.run(
+        ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    if raw.returncode != 0:
+        raise UsageError("Keychain 裡找不到 Claude 憑證，請先執行 claude 登入")
+    try:
+        return json.loads(raw.stdout)["claudeAiOauth"]["accessToken"]
+    except (json.JSONDecodeError, KeyError):
+        raise UsageError("Keychain 憑證格式無法解析")
+
+
+def fetch(token):
+    """用 curl 而不是 urllib：python.org 版的 Python 沒有 CA bundle，
+    urllib 會 CERTIFICATE_VERIFY_FAILED，而 curl 走的是 macOS 系統信任存放區。"""
+    proc = subprocess.run(
+        [
+            "curl", "-sS", "--max-time", str(TIMEOUT),
+            "-H", f"Authorization: Bearer {token}",
+            # 沒帶這個 header 端點會拒絕 OAuth token
+            "-H", "anthropic-beta: oauth-2025-04-20",
+            "-w", "\n%{http_code}",
+            USAGE_URL,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT + 5,
+    )
+    if proc.returncode != 0:
+        raise UsageError("連不上用量 API")
+
+    body, _, status = proc.stdout.rpartition("\n")
+    if status == "401" or status == "403":
+        raise UsageError("憑證已過期，請重新執行 claude 登入")
+    if status != "200":
+        raise UsageError(f"用量 API 回應 {status}")
+
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        raise UsageError("用量 API 回傳的內容無法解析")
+
+
+def save_cache(payload):
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    body = {"fetched_at": datetime.datetime.now().timestamp(), "usage": payload}
+    with open(CACHE, "w", encoding="utf-8") as f:
+        json.dump(body, f)
+
+
+def load_cache():
+    try:
+        with open(CACHE, encoding="utf-8") as f:
+            body = json.load(f)
+    except (OSError, json.JSONDecodeError):
         return None, None
+    fetched_at = datetime.datetime.fromtimestamp(body["fetched_at"])
+    return fetched_at, body["usage"]
 
-    latest = max(usable, key=lambda s: s["t"])
-    captured_at = datetime.datetime.fromtimestamp(latest["t"] / 1000)
-    usage = {k: v for k, v in latest["u"].items() if isinstance(v, (int, float))}
-    return captured_at, usage
+
+def parse_reset(value):
+    """把 API 回傳的 ISO 時間轉成本地時間。"""
+    if not value:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value).astimezone()
+    except ValueError:
+        return None
+
+
+def display_width(text):
+    """中日韓字元佔兩個半形寬，用來把標籤對齊成一欄。"""
+    return sum(2 if ord(ch) > 0x2E7F else 1 for ch in text)
+
+
+def pad_to(text, width):
+    """補到指定寬度：先用全形空白，剩下的奇數半形寬用普通空白補。"""
+    gap = width - display_width(text)
+    return "　" * (gap // 2) + " " * (gap % 2)
+
+
+def label_for(limit):
+    """把 API 的 limit 種類翻成選單裡的中文標籤。"""
+    if limit.get("group") == "session":
+        return "5 小時視窗"
+    kind = limit.get("kind", "")
+    if kind == "weekly_all":
+        return "週限額"
+    if kind.startswith("weekly_"):
+        return f"週限額（{kind[len('weekly_'):].title()}）"
+    return kind or "未知限額"
+
+
+def limits_from(payload):
+    """取出有百分比的限額，已用最多的排前面。"""
+    rows = [
+        limit
+        for limit in payload.get("limits", [])
+        if isinstance(limit.get("percent"), (int, float))
+    ]
+    return sorted(rows, key=lambda limit: limit["percent"], reverse=True)
 
 
 def main():
-    if not os.path.exists(SNAPSHOT):
-        unavailable("找不到快照檔，請先登入 Claude Desktop")
-        return
+    fetched_at, payload = None, None
+    error = None
 
     try:
-        captured_at, usage = load_latest()
-    except (json.JSONDecodeError, KeyError, OSError):
-        unavailable("快照檔無法解析")
+        payload = fetch(access_token())
+        fetched_at = datetime.datetime.now()
+        save_cache(payload)
+    except UsageError as exc:
+        error = str(exc)
+    except (OSError, subprocess.SubprocessError):
+        error = "無法執行查詢用量的指令"
+
+    # 這次取不到就退回快取，讓選單列不要突然變空白
+    if payload is None:
+        fetched_at, payload = load_cache()
+        if payload is None:
+            unavailable(error or "沒有可用的用量資料")
+            return
+
+    rows = limits_from(payload)
+    if not rows:
+        unavailable("API 沒有回傳任何限額資料")
         return
 
-    if not usage:
-        unavailable("快照檔沒有可用的用量資料")
-        return
-
-    session = usage.get(SESSION_KEY)
-    weekly = [v for k, v in usage.items() if k != SESSION_KEY]
-    strictest_used = max([session or 0] + weekly)
+    strictest_used = max(limit["percent"] for limit in rows)
     remaining = max(0, min(100, round(100 - strictest_used)))
 
-    age = datetime.datetime.now() - captured_at
-    stale = age > STALE_AFTER
+    age = datetime.datetime.now() - fetched_at
+    stale = bool(error) or age > STALE_AFTER
 
     # 過期時選單列標記問號，避免把舊數字當成現況
     suffix = "?" if stale else ""
     print(menu_bar_line(f"{remaining}%{suffix}", color_for(remaining)))
     print("---")
 
-    if session is not None:
-        window_end = captured_at + datetime.timedelta(hours=5)
-        print(f"5 小時視窗　剩餘 {100 - session:g}%（約 {window_end:%H:%M} 重置）")
-    if weekly:
-        print(f"週限額　　　剩餘 {100 - max(weekly):g}%")
+    labels = [label_for(limit) for limit in rows]
+    width = max(display_width(label) for label in labels)
+    for limit, label in zip(rows, labels):
+        line = f"{label}{pad_to(label, width)}　剩餘 {100 - limit['percent']:g}%"
+        resets_at = parse_reset(limit.get("resets_at"))
+        if resets_at:
+            same_day = resets_at.date() == datetime.datetime.now().astimezone().date()
+            stamp = f"{resets_at:%H:%M}" if same_day else f"{resets_at:%m-%d %H:%M}"
+            line += f"（{stamp} 重置）"
+        print(line)
 
     print("---")
     minutes = int(age.total_seconds() // 60)
-    print(f"採樣於 {captured_at:%m-%d %H:%M}（{minutes} 分鐘前）| color=gray")
-    if stale:
-        print("⚠️ 快照已過期，請開啟 Claude Desktop | color=orange")
+    print(f"更新於 {fetched_at:%m-%d %H:%M}（{minutes} 分鐘前）| color=gray")
+    if error:
+        print(f"⚠️ {error} | color=orange")
     print("重新整理 | refresh=true")
 
 

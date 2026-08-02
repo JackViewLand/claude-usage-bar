@@ -11,7 +11,7 @@
 ```
 
 腳本是冪等的，重複執行安全。它會依序：安裝 SwiftBar（若未安裝）→ 設定插件目錄
-`~/SwiftBarPlugins` → 複製 `claude.5m.py` → 啟動並刷新 SwiftBar → 檢查快照檔是否存在。
+`~/SwiftBarPlugins` → 複製 `claude.5m.py` → 啟動並刷新 SwiftBar → 檢查 Keychain 憑證。
 
 裝完後確認選單列出現橘色 Claude 星芒加百分比即可。可用這行手動刷新：
 
@@ -24,15 +24,16 @@ open "swiftbar://refreshallplugins"
 `claude.5m.py` 是 SwiftBar 插件。SwiftBar 依檔名裡的 `5m` 每 5 分鐘執行它一次，
 把 stdout 第一行顯示在選單列，`---` 之後的行變成下拉選單。
 
-資料來源是 Claude Desktop 自己寫在本機的快照檔：
+資料來源是 Anthropic 官方的用量端點 `https://api.anthropic.com/api/oauth/usage`，
+帶 `anthropic-beta: oauth-2025-04-20` header（沒帶會被拒），token 從 Keychain 的
+`Claude Code-credentials` 項目取得——就是 `claude` CLI 登入後存的那份。
 
-```
-~/Library/Application Support/Claude/plan-usage-history.json
-```
+回應裡 `limits` 陣列是最好用的部分：每筆有 `kind`（`session` / `weekly_all` / …）、
+`percent`（已用百分比）、`resets_at`。頂層另有 `five_hour` / `seven_day` 等舊欄位，
+內容重複，插件只讀 `limits`。結果快取在 `~/Library/Caches/claude-usage-bar/usage.json`。
 
-由 Claude 官方客戶端向伺服器取得後保存，本專案只做唯讀，不連網、不上傳任何東西。
-快照格式（無官方文件，靠觀察得出）：`samples` 陣列，每筆有 `t`（毫秒時間戳）和
-`u`（各限額已用百分比）。`u.fh` 是 5 小時視窗，其餘 key 視為週限額。
+早期版本讀的是 `~/Library/Application Support/Claude/plan-usage-history.json`，
+但現在的 Claude Desktop 不會寫這個檔，所以已經改掉，別再回去用它。
 
 ## 修改時要知道的事
 
@@ -44,11 +45,15 @@ open "swiftbar://refreshallplugins"
 **顏色門檻**在 `claude.5m.py` 開頭的 `WARN_BELOW` / `DANGER_BELOW`。
 警告色刻意用黃而非橘，避免和標誌本身的橘撞色。
 
-**改刷新頻率**直接改檔名（`claude.1m.py`），不用動內容。但數字是 Claude Desktop
-抓回來的，刷太快也不會更即時。
+**必須用 curl 而不是 urllib 發請求。** python.org 版的 Python 沒裝 CA bundle，
+`urllib` 會直接 `CERTIFICATE_VERIFY_FAILED`；`curl` 走 macOS 系統信任存放區，
+而且 macOS 一定有。SwiftBar 用的 python3 是哪一個並不保證，所以不能賭。
+
+**改刷新頻率**直接改檔名（`claude.1m.py`），不用動內容。但每次刷新都是一次
+API 查詢，不建議刷得太密。
 
 ## 已知限制
 
-- Claude Desktop 沒開時快照不會更新，超過 6 小時的資料會在數字後標 `?`
+- 憑證過期（`claude` 太久沒登入）時查詢會 401，選單列退回快取值並標 `?`
 - macOS 的選單列圖示只顯示在主顯示器，這是系統行為，無法讓兩個螢幕都顯示
-- 重置時間是「採樣時間 + 5 小時」的估算，不是伺服器回傳的真實視窗結束點
+- 用量端點沒有官方文件，欄位可能隨時改變
