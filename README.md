@@ -3,18 +3,25 @@
 在 macOS 選單列即時顯示 Claude 訂閱方案的剩餘用量。
 
 ```
-🟠 84%
-├─ 5 小時視窗　剩餘 84%（02:23 重置）
-├─ 週限額　　　剩餘 98%（08-09 00:59 重置）
-├─ 更新於 08-02 21:23（2 分鐘前）
+🟠 77%
+├─ Claude Desktop
+│    5 小時視窗　剩餘 77%（01:40 重置）
+│    週限額　　　剩餘 97%（08-08 13:00 重置）
+├─ Claude Code
+│    5 小時視窗　剩餘 87%（02:29 重置）
+│    週限額　　　剩餘 98%（08-09 00:59 重置）
+├─ 更新於 08-02 21:53（2 分鐘前）
 └─ 重新整理
 ```
+
+Claude Desktop 和 `claude` CLI 如果登入不同帳號，兩邊的用量是分開計的。
+插件兩個都查、都列出來，選單列取較吃緊的那個。登同一個帳號時會自動合併成一區。
 
 剩餘低於 40% 數字轉黃、低於 20% 轉紅。
 
 ## 安裝
 
-需求：macOS、[Homebrew](https://brew.sh)、已登入 Claude 訂閱帳號的 Claude Code（`claude` CLI）。
+需求：macOS、[Homebrew](https://brew.sh)，以及已登入 Claude 訂閱帳號的 Claude Desktop 或 `claude` CLI（有一個就能跑，兩個都有就兩個都顯示）。
 
 ```sh
 git clone <這個 repo> claude-usage-bar
@@ -47,10 +54,14 @@ open /Applications/SwiftBar.app
 https://api.anthropic.com/api/oauth/usage
 ```
 
-認證用的 OAuth token 取自 Keychain 裡 `Claude Code-credentials` 這個項目，
-也就是 `claude` CLI 登入後存的那份憑證。插件只讀 token 拿來認證，
-不碰對話內容，除了這個端點之外不連任何地方。
+認證用的 OAuth token 有兩個來源，有哪個就用哪個：
 
+- **`claude` CLI**：Keychain 裡的 `Claude Code-credentials`，明文 JSON。
+- **Claude Desktop**：`config.json` 裡的 `oauth:tokenCache`，用 Electron safeStorage
+  加密，金鑰在 Keychain 的 `Claude Safe Storage`。第一次讀會跳一次 Keychain 授權，
+  按「永遠允許」後就不再跳。
+
+插件只讀 token 拿來認證，不碰對話內容，除了這個端點之外不連任何地方。
 回應會快取在 `~/Library/Caches/claude-usage-bar/usage.json`。
 查詢失敗時沿用快取的舊值，並在百分比後面標一個 `?`。
 
@@ -76,16 +87,20 @@ SwiftBar 沒在跑，或插件目錄設錯。執行 `open -a SwiftBar`，然後�
 **有數字但沒有圖示**
 PNG 的 metadata 沒剝乾淨，見下方「換圖示」。
 
+**數字和 Claude Desktop 的 Usage 頁對不上**
+先展開選單看是不是列出了兩個帳號——Desktop 和 `claude` CLI 登入不同帳號時，
+用量是分開計的，兩邊的數字和重置時間本來就不一樣。
+
 **數字後面有 `?`**
-這次查詢失敗，顯示的是快取的舊值。展開選單看最後一行的原因。
+這次查詢失敗，顯示的是快取的舊值。展開選單看對應帳號下的橘色說明。
 
 **顯示 `--`**
-Keychain 裡沒有憑證，或憑證已過期。在終端機執行 `claude` 登入一次即可。
+兩個來源都沒有憑證，或憑證都已過期。登入 Claude Desktop，或在終端機執行 `claude` 登入。
 
 ## 自訂
 
 **改刷新頻率**：改檔名即可，`claude.1m.py` 就是每分鐘。不用動內容。
-（每次刷新都是一次 API 查詢，不建議刷得太密。）
+（每個帳號每次刷新都是一次 API 查詢，刷太密會被端點限流回 429。）
 
 **改顏色門檻**：`claude.5m.py` 開頭的 `WARN_BELOW` / `DANGER_BELOW`。
 

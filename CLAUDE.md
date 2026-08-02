@@ -25,12 +25,32 @@ open "swiftbar://refreshallplugins"
 把 stdout 第一行顯示在選單列，`---` 之後的行變成下拉選單。
 
 資料來源是 Anthropic 官方的用量端點 `https://api.anthropic.com/api/oauth/usage`，
-帶 `anthropic-beta: oauth-2025-04-20` header（沒帶會被拒），token 從 Keychain 的
-`Claude Code-credentials` 項目取得——就是 `claude` CLI 登入後存的那份。
+帶 `anthropic-beta: oauth-2025-04-20` header（沒帶會被拒）。
 
 回應裡 `limits` 陣列是最好用的部分：每筆有 `kind`（`session` / `weekly_all` / …）、
 `percent`（已用百分比）、`resets_at`。頂層另有 `five_hour` / `seven_day` 等舊欄位，
-內容重複，插件只讀 `limits`。結果快取在 `~/Library/Caches/claude-usage-bar/usage.json`。
+內容重複，插件只讀 `limits`。結果快取在 `~/Library/Caches/claude-usage-bar/usage.json`，
+以來源為 key 分開存。
+
+## 兩個憑證來源
+
+**Claude Desktop 和 claude CLI 可以登入不同帳號**，那樣兩邊的百分比和重置時間都會不同。
+這不是 bug，插件把兩個都查、都列出來，選單列取較吃緊的那個。兩邊登同一個帳號時
+數字會一模一樣，這時 `dedupe()` 會合併成一個區塊、不顯示帳號標題。
+
+| 來源 | 憑證位置 | 取法 |
+| --- | --- | --- |
+| `claude` CLI | Keychain `Claude Code-credentials` | 明文 JSON，直接讀 |
+| Claude Desktop | `~/Library/Application Support/Claude/config.json` 的 `oauth:tokenCache` | 加密，見下 |
+
+Desktop 那份是 Electron safeStorage（也就是 Chromium OSCrypt）加密的：base64 解開後
+前 3 bytes 是版本標記 `v10`，其後為 AES-128-CBC 密文；金鑰是 Keychain 項目
+`Claude Safe Storage` 的密碼經 `PBKDF2-HMAC-SHA1(salt="saltysalt", iterations=1003, dklen=16)`
+導出，IV 是 16 個空白字元。解密用 `openssl`，因為 Python 標準函式庫沒有 AES。
+解出來是一個 dict，同一帳號會有多筆不同 scope 的 token，數字都一樣，取最晚過期的即可。
+
+讀 `Claude Safe Storage` 會跳一次 Keychain 授權（那個項目的 ACL 只允許 Claude.app），
+按「永遠允許」後就不再跳。
 
 早期版本讀的是 `~/Library/Application Support/Claude/plan-usage-history.json`，
 但現在的 Claude Desktop 不會寫這個檔，所以已經改掉，別再回去用它。
@@ -54,6 +74,8 @@ API 查詢，不建議刷得太密。
 
 ## 已知限制
 
-- 憑證過期（`claude` 太久沒登入）時查詢會 401，選單列退回快取值並標 `?`
+- 憑證過期時查詢會 401，該來源退回快取值並標 `?`
+- 用量端點自己會限流，刷太密會拿到 429（一般 5 分鐘一次不會踩到）
+- Desktop 憑證的解密方式依賴 Electron safeStorage 的實作細節，官方改版可能失效
 - macOS 的選單列圖示只顯示在主顯示器，這是系統行為，無法讓兩個螢幕都顯示
 - 用量端點沒有官方文件，欄位可能隨時改變

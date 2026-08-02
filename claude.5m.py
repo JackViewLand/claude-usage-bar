@@ -1,25 +1,34 @@
 #!/usr/bin/env python3
 
 # <xbar.title>Claude Usage</xbar.title>
-# <xbar.version>v2.0</xbar.version>
+# <xbar.version>v3.0</xbar.version>
 # <xbar.desc>顯示 Claude 訂閱方案的剩餘用量（查詢 Anthropic 官方用量 API）</xbar.desc>
 # <xbar.dependencies>python3</xbar.dependencies>
 
 """SwiftBar / xbar 插件：顯示 Claude 剩餘用量。
 
 檔名中的 5m 代表每 5 分鐘刷新一次。
-資料來源是 Anthropic 的 OAuth 用量端點，認證用的 token 取自 Keychain 裡
-Claude Code 存的那份憑證。取回的結果會快取在本機，連線失敗時沿用舊值並標記過期。
+資料來源是 Anthropic 的 OAuth 用量端點。Claude Desktop 和 claude CLI 可能登入
+不同帳號，兩邊的憑證都會查，選單列取較吃緊的那個。結果會快取在本機，
+查詢失敗時沿用舊值並標記過期。
 """
 
+import base64
 import datetime
+import hashlib
 import json
 import os
 import subprocess
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-# Claude Code 登入後把 OAuth 憑證存在這個 Keychain 項目裡
-KEYCHAIN_SERVICE = "Claude Code-credentials"
+# Claude Code 登入後把 OAuth 憑證明文存在這個 Keychain 項目裡
+CODE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+# Claude Desktop 則是把憑證加密寫進 config.json，金鑰放在這個 Keychain 項目
+DESKTOP_KEYCHAIN_SERVICE = "Claude Safe Storage"
+DESKTOP_CONFIG = os.path.expanduser(
+    "~/Library/Application Support/Claude/config.json"
+)
+SOURCE_LABELS = {"desktop": "Claude Desktop", "code": "Claude Code"}
 CACHE = os.path.expanduser("~/Library/Caches/claude-usage-bar/usage.json")
 # 快取超過 6 小時就視為過期，數字後面標問號
 STALE_AFTER = datetime.timedelta(hours=6)
@@ -61,20 +70,69 @@ class UsageError(Exception):
     """訊息直接顯示給使用者看，所以要寫成人話。"""
 
 
-def access_token():
-    """從 Keychain 取出 Claude Code 的 OAuth access token。"""
+class NotConfigured(Exception):
+    """這個來源沒裝或沒登入，安靜略過而不是報錯。"""
+
+
+def keychain_secret(service):
     raw = subprocess.run(
-        ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+        ["security", "find-generic-password", "-s", service, "-w"],
         capture_output=True,
         text=True,
         timeout=TIMEOUT,
     )
     if raw.returncode != 0:
-        raise UsageError("Keychain 裡找不到 Claude 憑證，請先執行 claude 登入")
+        raise NotConfigured(service)
+    return raw.stdout.strip()
+
+
+def code_token():
+    """claude CLI 登入後把憑證以明文 JSON 存在 Keychain。"""
     try:
-        return json.loads(raw.stdout)["claudeAiOauth"]["accessToken"]
+        return json.loads(keychain_secret(CODE_KEYCHAIN_SERVICE))["claudeAiOauth"][
+            "accessToken"
+        ]
     except (json.JSONDecodeError, KeyError):
         raise UsageError("Keychain 憑證格式無法解析")
+
+
+def desktop_token():
+    """Claude Desktop 用 Electron 的 safeStorage 把憑證加密後寫進 config.json。
+
+    格式是 Chromium 的 OSCrypt：前 3 bytes 是版本標記 v10，其後是
+    AES-128-CBC 密文，金鑰由 Keychain 裡的密碼經 PBKDF2 導出，IV 是 16 個空白。
+    解密用 openssl 而不是 Python：標準函式庫沒有 AES，而 macOS 一定有 openssl。
+    """
+    if not os.path.exists(DESKTOP_CONFIG):
+        raise NotConfigured(DESKTOP_CONFIG)
+    try:
+        with open(DESKTOP_CONFIG, encoding="utf-8") as f:
+            blob = json.load(f)["oauth:tokenCache"]
+    except (OSError, json.JSONDecodeError, KeyError):
+        raise NotConfigured(DESKTOP_CONFIG)
+
+    key = hashlib.pbkdf2_hmac(
+        "sha1", keychain_secret(DESKTOP_KEYCHAIN_SERVICE).encode(), b"saltysalt", 1003, 16
+    )
+    proc = subprocess.run(
+        ["openssl", "enc", "-d", "-aes-128-cbc", "-K", key.hex(), "-iv", "20" * 16],
+        input=base64.b64decode(blob)[3:],
+        capture_output=True,
+        timeout=TIMEOUT,
+    )
+    if proc.returncode != 0:
+        raise UsageError("Claude Desktop 憑證解不開")
+
+    try:
+        entries = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        raise UsageError("Claude Desktop 憑證格式無法解析")
+    if not entries:
+        raise NotConfigured(DESKTOP_CONFIG)
+
+    # 同一個帳號會有多筆不同 scope 的 token，數字都一樣，挑最晚過期的用
+    newest = max(entries.values(), key=lambda entry: entry.get("expiresAt") or 0)
+    return newest["token"]
 
 
 def fetch(token):
@@ -98,7 +156,10 @@ def fetch(token):
 
     body, _, status = proc.stdout.rpartition("\n")
     if status == "401" or status == "403":
-        raise UsageError("憑證已過期，請重新執行 claude 登入")
+        raise UsageError("憑證已過期，請重新登入")
+    if status == "429":
+        # 用量端點自己也會限流，刷太密就會踩到，下次刷新自然會恢復
+        raise UsageError("查詢太頻繁，稍後自動重試")
     if status != "200":
         raise UsageError(f"用量 API 回應 {status}")
 
@@ -108,21 +169,20 @@ def fetch(token):
         raise UsageError("用量 API 回傳的內容無法解析")
 
 
-def save_cache(payload):
+def save_cache(cache):
     os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    body = {"fetched_at": datetime.datetime.now().timestamp(), "usage": payload}
     with open(CACHE, "w", encoding="utf-8") as f:
-        json.dump(body, f)
+        json.dump(cache, f)
 
 
 def load_cache():
+    """快取以來源為 key：{"code": {"fetched_at": …, "usage": …}, …}"""
     try:
         with open(CACHE, encoding="utf-8") as f:
-            body = json.load(f)
+            cache = json.load(f)
     except (OSError, json.JSONDecodeError):
-        return None, None
-    fetched_at = datetime.datetime.fromtimestamp(body["fetched_at"])
-    return fetched_at, body["usage"]
+        return {}
+    return cache if isinstance(cache, dict) else {}
 
 
 def parse_reset(value):
@@ -168,58 +228,108 @@ def limits_from(payload):
     return sorted(rows, key=lambda limit: limit["percent"], reverse=True)
 
 
-def main():
-    fetched_at, payload = None, None
-    error = None
+def collect():
+    """查兩個來源，回傳 [(來源, 限額列表, 取得時間, 錯誤訊息)]。
 
-    try:
-        payload = fetch(access_token())
-        fetched_at = datetime.datetime.now()
-        save_cache(payload)
-    except UsageError as exc:
-        error = str(exc)
-    except (OSError, subprocess.SubprocessError):
-        error = "無法執行查詢用量的指令"
+    沒安裝或沒登入的來源直接略過；查詢失敗但有快取的來源沿用舊值並帶著錯誤訊息。
+    """
+    cache = load_cache()
+    now = datetime.datetime.now()
+    results = []
 
-    # 這次取不到就退回快取，讓選單列不要突然變空白
-    if payload is None:
-        fetched_at, payload = load_cache()
-        if payload is None:
-            unavailable(error or "沒有可用的用量資料")
-            return
+    for source, token_of in (("desktop", desktop_token), ("code", code_token)):
+        error = None
+        try:
+            payload = fetch(token_of())
+            cache[source] = {"fetched_at": now.timestamp(), "usage": payload}
+        except NotConfigured:
+            cache.pop(source, None)
+            continue
+        except UsageError as exc:
+            error = str(exc)
+        except (OSError, subprocess.SubprocessError):
+            error = "無法執行查詢用量的指令"
 
-    rows = limits_from(payload)
-    if not rows:
-        unavailable("API 沒有回傳任何限額資料")
-        return
+        entry = cache.get(source)
+        if entry is None:
+            # 沒有任何可顯示的數字，只留下錯誤訊息
+            results.append((source, [], None, error))
+            continue
 
-    strictest_used = max(limit["percent"] for limit in rows)
-    remaining = max(0, min(100, round(100 - strictest_used)))
+        rows = limits_from(entry["usage"])
+        fetched_at = datetime.datetime.fromtimestamp(entry["fetched_at"])
+        results.append((source, rows, fetched_at, error))
 
-    age = datetime.datetime.now() - fetched_at
-    stale = bool(error) or age > STALE_AFTER
+    save_cache(cache)
+    return results
 
-    # 過期時選單列標記問號，避免把舊數字當成現況
-    suffix = "?" if stale else ""
-    print(menu_bar_line(f"{remaining}%{suffix}", color_for(remaining)))
-    print("---")
 
+def dedupe(results):
+    """兩邊登入同一個帳號時數字會一模一樣，這時只顯示一區塊。"""
+    if len(results) != 2:
+        return results
+    fingerprints = [
+        [(limit["kind"], limit["percent"], limit.get("resets_at")) for limit in rows]
+        for _, rows, _, _ in results
+    ]
+    if fingerprints[0] and fingerprints[0] == fingerprints[1]:
+        return results[:1]
+    return results
+
+
+def print_rows(rows):
     labels = [label_for(limit) for limit in rows]
     width = max(display_width(label) for label in labels)
+    today = datetime.datetime.now().astimezone().date()
     for limit, label in zip(rows, labels):
         line = f"{label}{pad_to(label, width)}　剩餘 {100 - limit['percent']:g}%"
         resets_at = parse_reset(limit.get("resets_at"))
         if resets_at:
-            same_day = resets_at.date() == datetime.datetime.now().astimezone().date()
-            stamp = f"{resets_at:%H:%M}" if same_day else f"{resets_at:%m-%d %H:%M}"
+            stamp = (
+                f"{resets_at:%H:%M}"
+                if resets_at.date() == today
+                else f"{resets_at:%m-%d %H:%M}"
+            )
             line += f"（{stamp} 重置）"
         print(line)
 
+
+def main():
+    results = dedupe(collect())
+    usable = [r for r in results if r[1]]
+
+    if not usable:
+        reason = next((r[3] for r in results if r[3]), None)
+        unavailable(reason or "找不到 Claude 憑證，請先登入 Claude Desktop 或 claude CLI")
+        return
+
+    now = datetime.datetime.now()
+    # 選單列取所有帳號中最吃緊的那個，避免其中一邊快爆了卻看不出來
+    strictest_used = max(limit["percent"] for _, rows, _, _ in usable for limit in rows)
+    remaining = max(0, min(100, round(100 - strictest_used)))
+    stale = any(
+        error or now - fetched_at > STALE_AFTER for _, _, fetched_at, error in usable
+    )
+
+    # 過期時選單列標記問號，避免把舊數字當成現況
+    print(menu_bar_line(f"{remaining}%{'?' if stale else ''}", color_for(remaining)))
     print("---")
-    minutes = int(age.total_seconds() // 60)
-    print(f"更新於 {fetched_at:%m-%d %H:%M}（{minutes} 分鐘前）| color=gray")
-    if error:
-        print(f"⚠️ {error} | color=orange")
+
+    # 只有一個來源時就不必標帳號名稱了。用 results 而不是 usable 判斷，
+    # 否則某個來源只剩錯誤訊息時，那行會看起來像是另一個帳號的錯誤。
+    show_labels = len(results) > 1
+    for source, rows, fetched_at, error in results:
+        if show_labels:
+            print(f"{SOURCE_LABELS[source]} | color=gray")
+        if rows:
+            print_rows(rows)
+        if error:
+            print(f"⚠️ {error} | color=orange")
+
+    print("---")
+    newest = max(fetched_at for _, _, fetched_at, _ in usable)
+    minutes = int((now - newest).total_seconds() // 60)
+    print(f"更新於 {newest:%m-%d %H:%M}（{minutes} 分鐘前）| color=gray")
     print("重新整理 | refresh=true")
 
 
