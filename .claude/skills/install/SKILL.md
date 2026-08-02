@@ -1,0 +1,44 @@
+---
+name: install
+description: 在這台 Mac 上安裝 claude-usage-bar 選單列插件。當使用者說要安裝、部署、設定這個專案，或在新機器上 clone 後想把它跑起來時使用。
+---
+
+# 安裝 claude-usage-bar
+
+## 做法
+
+執行專案根目錄的安裝腳本：
+
+```sh
+./install.sh
+```
+
+腳本是冪等的，重複執行安全。它會安裝 SwiftBar、設定插件目錄 `~/SwiftBarPlugins`、
+複製插件、啟動 SwiftBar 並刷新。
+
+## 執行後要確認的事
+
+1. 腳本最後會印出資料來源檢查結果。若顯示「尚未找到快照檔」，代表使用者還沒安裝或
+   登入 Claude Desktop——告訴他們要先裝好並用過一次，數字才會出現。
+
+2. 請使用者確認選單列出現了橘色 Claude 星芒加百分比。
+
+## 使用者回報問題時
+
+**看不到任何東西**：先確認 SwiftBar 有在跑（`pgrep -x SwiftBar`），
+再確認 `defaults read com.ameba.SwiftBar PluginDirectory` 指向 `~/SwiftBarPlugins`。
+
+**只有一個螢幕看得到**：這是 macOS 的行為，不是 bug。選單列右側圖示只顯示在主顯示器。
+要換螢幕得到「系統設定 → 顯示器 → 排列方式」拖動白色長條，且會連帶搬動所有選單列圖示。
+沒有辦法讓兩個螢幕同時顯示。
+
+**有數字但沒圖示**：PNG metadata 沒剝乾淨。用 `tools/strip-png.py` 重新產生 base64，
+細節見 CLAUDE.md 的「修改時要知道的事」。
+
+**數字不動**：Claude Desktop 沒開，快照不會更新。
+
+## 手動刷新
+
+```sh
+open "swiftbar://refreshallplugins"
+```
