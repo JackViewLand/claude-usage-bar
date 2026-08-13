@@ -11,7 +11,8 @@
 ```
 
 腳本是冪等的，重複執行安全。它會依序：安裝 SwiftBar（若未安裝）→ 設定插件目錄
-`~/SwiftBarPlugins` → 複製 `claude.5m.py` → 啟動並刷新 SwiftBar → 檢查 Keychain 憑證。
+`~/SwiftBarPlugins` → 複製 `claude.5m.py` → 啟動並刷新 SwiftBar →
+把 SwiftBar 加進登入項目 → 檢查 Keychain 憑證。
 
 裝完後確認選單列出現橘色 Claude 星芒加百分比即可。可用這行手動刷新：
 
@@ -66,6 +67,11 @@ Desktop 那份是 Electron safeStorage（也就是 Chromium OSCrypt）加密的�
 選單列會只顯示文字、圖不出現，且不會報錯。`sips` 縮圖後 metadata 仍會殘留原始尺寸，
 光縮圖不夠。必須只保留 `IHDR / PLTE / IDAT / IEND / tRNS` 這幾個 chunk。
 剝除工具在 `tools/strip-png.py`。尺寸用 16px，36px 在選單列會過大。
+
+**SwiftBar 不會自己註冊登入項目。** 只是 `open` 它，重開機後就沒人啟動，
+選單列會整個空掉——插件和設定都還在，但看起來像壞了。`install.sh` 用
+`osascript` 對 System Events 加登入項目來處理，並先讀清單確保冪等。
+這一步會跳一次自動化授權對話框；被拒時腳本不中止，只印出手動設定的指引。
 
 **顏色門檻**在 `claude.5m.py` 開頭的 `WARN_BELOW` / `DANGER_BELOW`。
 警告色刻意用黃而非橘，避免和標誌本身的橘撞色。

@@ -33,6 +33,22 @@ open /Applications/SwiftBar.app
 sleep 2
 open "swiftbar://refreshallplugins" || true
 
+echo "==> 設定開機自動啟動"
+# SwiftBar 自己不會註冊登入項目，不設的話重開機後選單列就是空的
+if login_items="$(osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null)"; then
+  if print -r -- "$login_items" | grep -qE '(^|, )SwiftBar(, |$)'; then
+    echo "已設定，略過"
+  elif osascript -e 'tell application "System Events" to make login item at end with properties {path:"/Applications/SwiftBar.app", hidden:false}' >/dev/null 2>&1; then
+    echo "已加入登入項目"
+  else
+    echo "加入登入項目失敗，請手動到「系統設定 → 一般 → 登入項目與擴充功能」加入 SwiftBar。"
+  fi
+else
+  echo "讀不到登入項目清單（通常是控制「系統事件」的自動化權限被拒）。"
+  echo "請手動到「系統設定 → 一般 → 登入項目與擴充功能」把 SwiftBar 加進去，"
+  echo "否則下次重開機選單列不會出現。"
+fi
+
 echo "==> 檢查資料來源"
 if security find-generic-password -s "Claude Code-credentials" -w >/dev/null 2>&1; then
   echo "找到 Claude 憑證，選單列應該已經顯示用量。"

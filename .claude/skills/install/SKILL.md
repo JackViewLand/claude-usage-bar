@@ -14,7 +14,7 @@ description: 在這台 Mac 上安裝 claude-usage-bar 選單列插件。當使�
 ```
 
 腳本是冪等的，重複執行安全。它會安裝 SwiftBar、設定插件目錄 `~/SwiftBarPlugins`、
-複製插件、啟動 SwiftBar 並刷新。
+複製插件、啟動 SwiftBar 並刷新，最後把 SwiftBar 加進登入項目。
 
 ## 執行後要確認的事
 
@@ -22,11 +22,17 @@ description: 在這台 Mac 上安裝 claude-usage-bar 選單列插件。當使�
    請他們登入 Claude Desktop 或在終端機執行 `claude` 登入，數字才會出現。
 
 2. 第一次執行插件時，讀 Claude Desktop 的憑證會跳一次 Keychain 授權對話框，
-   請使用者按「永遠允許」，之後就不會再跳。
+   請使用者按「永遠允許」，之後就不會再跳。加登入項目那步也會跳一次
+   控制「系統事件」的自動化授權，同樣請他們允許。
 
 3. 請使用者確認選單列出現了橘色 Claude 星芒加百分比。
 
 ## 使用者回報問題時
+
+**重開機後就不見了**：SwiftBar 沒被設成開機自動啟動——這是最常見的原因，
+插件和設定通常都還在。用
+`osascript -e 'tell application "System Events" to get the name of every login item'`
+確認清單裡有沒有 SwiftBar，沒有就重跑 `./install.sh` 補上。
 
 **看不到任何東西**：先確認 SwiftBar 有在跑（`pgrep -x SwiftBar`），
 再確認 `defaults read com.ameba.SwiftBar PluginDirectory` 指向 `~/SwiftBarPlugins`。

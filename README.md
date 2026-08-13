@@ -32,7 +32,11 @@ cd claude-usage-bar
 ./install.sh
 ```
 
-腳本會自動安裝 SwiftBar、設定插件目錄、複製插件並啟動。重複執行是安全的。
+腳本會自動安裝 SwiftBar、設定插件目錄、複製插件、把 SwiftBar 加進登入項目並啟動。
+重複執行是安全的。
+
+加登入項目那一步會跳一次「終端機想要控制系統事件」的授權對話框，按允許即可；
+拒絕的話腳本會照樣裝完，只是重開機後選單列不會自己出現。
 
 裝完選單列就會出現橘色 Claude 星芒加百分比。如果沒出現，往下看疑難排解。
 
@@ -47,6 +51,13 @@ defaults write com.ameba.SwiftBar PluginDirectory -string "$HOME/SwiftBarPlugins
 cp claude.5m.py ~/SwiftBarPlugins/
 chmod +x ~/SwiftBarPlugins/claude.5m.py
 open /Applications/SwiftBar.app
+```
+
+再到「系統設定 → 一般 → 登入項目與擴充功能」把 SwiftBar 加進去，
+否則重開機後不會自動啟動。要用指令的話：
+
+```sh
+osascript -e 'tell application "System Events" to make login item at end with properties {path:"/Applications/SwiftBar.app", hidden:false}'
 ```
 
 ## 它從哪裡拿到數字
@@ -77,6 +88,16 @@ https://api.anthropic.com/api/oauth/usage
 直接印出結果（會夾帶一行 base64 圖示資料，可忽略）。
 
 ## 疑難排解
+
+**重開機後就不見了**
+SwiftBar 沒被設成開機自動啟動。檢查：
+
+```sh
+osascript -e 'tell application "System Events" to get the name of every login item'
+```
+
+清單裡沒有 SwiftBar 的話，重跑 `./install.sh` 補上，或到
+「系統設定 → 一般 → 登入項目與擴充功能」手動加入 `/Applications/SwiftBar.app`。
 
 **選單列沒有任何東西**
 SwiftBar 沒在跑，或插件目錄設錯。執行 `open -a SwiftBar`，然後確認
